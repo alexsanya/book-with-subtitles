@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Translate Spanish paragraphs to Russian using PydanticAI and OpenAI.
+Translate Spanish paragraphs to Russian using PydanticAI and OpenAI with concurrent processing.
 
 Reads paragraphs from paragraphs.json, processes each through:
 1. Cleaning agent: removes special characters and fixes spelling
 2. Translation agent: translates to Russian with refinement step
 
+Uses async/await with semaphore-controlled concurrency for parallel API calls.
 Output is saved to subtitles.json as an array of objects with ES and RU fields.
 """
 
 import argparse
+import asyncio
 import json
 import os
-import time
 from pathlib import Path
 from typing import Optional
 
@@ -80,67 +81,191 @@ translation_agent = Agent(
 
 
 # ============================================================================
+# Shared State for Concurrent Processing
+# ============================================================================
+
+class ProcessingState:
+    """Thread-safe state for tracking concurrent processing."""
+
+    def __init__(self):
+        self.success_count = 0
+        self.failed_count = 0
+        self.lock = asyncio.Lock()
+
+    async def increment_success(self):
+        async with self.lock:
+            self.success_count += 1
+
+    async def increment_failed(self):
+        async with self.lock:
+            self.failed_count += 1
+
+    async def get_counts(self):
+        async with self.lock:
+            return self.success_count, self.failed_count
+
+
+# ============================================================================
 # Processing Functions
 # ============================================================================
 
-def process_paragraph(text: str, max_retries: int = 3) -> Optional[SubtitleItem]:
+async def process_paragraph_async(
+    text: str,
+    semaphore: asyncio.Semaphore,
+    state: ProcessingState,
+    max_retries: int = 3
+) -> Optional[SubtitleItem]:
     """
-    Process a single paragraph: clean and translate.
+    Process a single paragraph asynchronously: clean and translate.
 
     Args:
         text: Raw Spanish text to process
+        semaphore: Semaphore to limit concurrent requests
+        state: Shared processing state for tracking
         max_retries: Maximum number of retry attempts for API calls
 
     Returns:
         SubtitleItem with cleaned Spanish and Russian translation, or None if failed
     """
-    # Retry logic with exponential backoff
-    for attempt in range(max_retries):
-        try:
-            # Step 1: Clean the Spanish text
-            clean_result = cleaning_agent.run_sync(text)
-            cleaned_spanish = clean_result.output.text
+    async with semaphore:  # Limit concurrent API calls
+        # Retry logic with exponential backoff
+        for attempt in range(max_retries):
+            try:
+                # Step 1: Clean the Spanish text
+                clean_result = await cleaning_agent.run(text)
+                cleaned_spanish = clean_result.output.text
 
-            # Step 2: Translate to Russian
-            translation_result = translation_agent.run_sync(cleaned_spanish)
-            russian_text = translation_result.output.translation
+                # Step 2: Translate to Russian
+                translation_result = await translation_agent.run(cleaned_spanish)
+                russian_text = translation_result.output.translation
 
-            # Create final subtitle item
-            return SubtitleItem(ES=cleaned_spanish, RU=russian_text)
+                # Create final subtitle item
+                await state.increment_success()
+                return SubtitleItem(ES=cleaned_spanish, RU=russian_text)
 
-        except Exception as e:
-            if attempt < max_retries - 1:
-                # Exponential backoff: wait 2^attempt seconds
-                wait_time = 2 ** attempt
-                time.sleep(wait_time)
-            else:
-                # Final attempt failed
-                print(f"\nError processing paragraph after {max_retries} attempts: {e}")
-                return None
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    # Exponential backoff: wait 2^attempt seconds
+                    wait_time = 2 ** attempt
+                    await asyncio.sleep(wait_time)
+                else:
+                    # Final attempt failed
+                    await state.increment_failed()
+                    return None
 
     return None
 
 
-def save_subtitles(subtitles: list[SubtitleItem], output_file: Path) -> None:
+async def save_subtitles_async(
+    subtitles: list[SubtitleItem],
+    output_file: Path,
+    lock: asyncio.Lock
+) -> None:
     """
-    Save subtitles to JSON file.
+    Save subtitles to JSON file with async lock protection.
 
     Args:
         subtitles: List of SubtitleItem objects
         output_file: Path to output JSON file
+        lock: Lock to prevent concurrent writes
     """
-    # Convert Pydantic models to dicts
-    data = [item.model_dump() for item in subtitles]
+    async with lock:
+        # Convert Pydantic models to dicts
+        data = [item.model_dump() for item in subtitles]
 
-    with output_file.open('w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        # Write to file synchronously (file I/O is fast enough)
+        with output_file.open('w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def main():
-    """Main processing function."""
+async def process_all_paragraphs(
+    paragraphs: list[str],
+    concurrency: int,
+    batch_size: int,
+    output_path: Path
+) -> tuple[list[SubtitleItem], int]:
+    """
+    Process all paragraphs with concurrent execution.
+
+    Args:
+        paragraphs: List of paragraphs to process
+        concurrency: Maximum number of concurrent API requests
+        batch_size: Save progress every N items
+        output_path: Path to output file
+
+    Returns:
+        Tuple of (subtitles list, failed count)
+    """
+    semaphore = asyncio.Semaphore(concurrency)
+    state = ProcessingState()
+    save_lock = asyncio.Lock()
+
+    # Storage for results (preserving order)
+    results: list[Optional[SubtitleItem]] = [None] * len(paragraphs)
+    subtitles: list[SubtitleItem] = []
+
+    # Progress bar with custom format
+    pbar = tqdm(
+        total=len(paragraphs),
+        desc="Translating",
+        unit="paragraph",
+        bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]'
+    )
+
+    async def process_with_index(idx: int, text: str):
+        """Process a paragraph and store result at correct index."""
+        result = await process_paragraph_async(text, semaphore, state, max_retries=3)
+        results[idx] = result
+
+        # Update progress bar with current stats
+        success, failed = await state.get_counts()
+        pbar.set_postfix_str(f"✓ {success} | ✗ {failed}", refresh=False)
+        pbar.update(1)
+
+        # Save in batches
+        if (idx + 1) % batch_size == 0:
+            # Collect all completed results so far
+            current_subtitles = []
+            for r in results[:idx + 1]:
+                if r is not None:
+                    current_subtitles.append(r)
+                else:
+                    # Placeholder for failed items
+                    current_subtitles.append(SubtitleItem(
+                        ES=paragraphs[results.index(r)] if r in results else "",
+                        RU="[TRANSLATION FAILED]"
+                    ))
+            await save_subtitles_async(current_subtitles, output_path, save_lock)
+
+    # Process all paragraphs concurrently
+    tasks = [
+        process_with_index(idx, text)
+        for idx, text in enumerate(paragraphs)
+    ]
+
+    await asyncio.gather(*tasks)
+    pbar.close()
+
+    # Build final subtitles list
+    for idx, result in enumerate(results):
+        if result is not None:
+            subtitles.append(result)
+        else:
+            # Add placeholder for failed items
+            subtitles.append(SubtitleItem(
+                ES=paragraphs[idx],
+                RU="[TRANSLATION FAILED]"
+            ))
+
+    final_success, final_failed = await state.get_counts()
+    return subtitles, final_failed
+
+
+async def main_async():
+    """Main async processing function."""
     # Parse command-line arguments
     parser = argparse.ArgumentParser(
-        description="Translate Spanish paragraphs to Russian using PydanticAI and OpenAI"
+        description="Translate Spanish paragraphs to Russian using PydanticAI and OpenAI (with concurrency)"
     )
     parser.add_argument(
         '--limit',
@@ -165,6 +290,12 @@ def main():
         type=int,
         default=10,
         help='Save progress every N items (default: 10)'
+    )
+    parser.add_argument(
+        '--concurrency',
+        type=int,
+        default=10,
+        help='Maximum number of concurrent API requests (default: 10)'
     )
 
     args = parser.parse_args()
@@ -192,35 +323,22 @@ def main():
     else:
         print(f"Processing all {total_paragraphs} paragraphs")
 
-    # Process paragraphs with progress bar
-    subtitles = []
-    failed_count = 0
+    print(f"Concurrency level: {args.concurrency} simultaneous requests")
+    print(f"Batch save interval: every {args.batch_size} items\n")
+
+    # Process paragraphs concurrently
     output_path = Path(args.output)
-
-    with tqdm(total=len(paragraphs), desc="Translating", unit="paragraph") as pbar:
-        for i, paragraph in enumerate(paragraphs):
-            # Process the paragraph
-            result = process_paragraph(paragraph)
-
-            if result:
-                subtitles.append(result)
-            else:
-                failed_count += 1
-                # Add placeholder for failed items to maintain indexing
-                subtitles.append(SubtitleItem(
-                    ES=paragraph,
-                    RU="[TRANSLATION FAILED]"
-                ))
-
-            # Save progress in batches
-            if (i + 1) % args.batch_size == 0 or (i + 1) == len(paragraphs):
-                save_subtitles(subtitles, output_path)
-
-            # Update progress bar
-            pbar.update(1)
+    subtitles, failed_count = await process_all_paragraphs(
+        paragraphs,
+        args.concurrency,
+        args.batch_size,
+        output_path
+    )
 
     # Final save
-    save_subtitles(subtitles, output_path)
+    async with asyncio.Lock():
+        save_lock = asyncio.Lock()
+        await save_subtitles_async(subtitles, output_path, save_lock)
 
     # Print summary
     print(f"\n{'='*60}")
@@ -232,6 +350,11 @@ def main():
     print(f"{'='*60}")
 
     return 0
+
+
+def main():
+    """Synchronous entry point that runs async main."""
+    return asyncio.run(main_async())
 
 
 if __name__ == "__main__":
