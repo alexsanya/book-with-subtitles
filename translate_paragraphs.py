@@ -297,6 +297,11 @@ async def main_async():
         default=10,
         help='Maximum number of concurrent API requests (default: 10)'
     )
+    parser.add_argument(
+        '--retry-failed',
+        action='store_true',
+        help='Retry only failed translations from existing subtitles.json (marked with [TRANSLATION FAILED])'
+    )
 
     args = parser.parse_args()
 
@@ -306,7 +311,84 @@ async def main_async():
         print("Please set it with: export OPENAI_API_KEY='your-api-key'")
         return 1
 
-    # Load input paragraphs
+    # Handle retry-failed mode
+    if args.retry_failed:
+        output_path = Path(args.output)
+        if not output_path.exists():
+            print(f"Error: Cannot retry failed translations - output file not found: {args.output}")
+            print("Run without --retry-failed first to create the initial subtitles.json file")
+            return 1
+
+        # Load existing subtitles
+        with output_path.open('r', encoding='utf-8') as f:
+            existing_subtitles = json.load(f)
+
+        # Find failed items (marked with [TRANSLATION FAILED])
+        failed_indices = []
+        failed_texts = []
+        for idx, item in enumerate(existing_subtitles):
+            if item.get('RU') == '[TRANSLATION FAILED]':
+                failed_indices.append(idx)
+                failed_texts.append(item.get('ES', ''))
+
+        if not failed_indices:
+            print("No failed translations found in subtitles.json")
+            print("All translations completed successfully!")
+            return 0
+
+        print(f"Found {len(failed_indices)} failed translations to retry")
+        print(f"Failed item indices: {failed_indices[:10]}{'...' if len(failed_indices) > 10 else ''}")
+
+        # Process only failed items
+        print(f"Concurrency level: {args.concurrency} simultaneous requests\n")
+
+        # Process failed paragraphs
+        semaphore = asyncio.Semaphore(args.concurrency)
+        state = ProcessingState()
+
+        # Progress bar
+        pbar = tqdm(
+            total=len(failed_texts),
+            desc="Retrying failed",
+            unit="paragraph",
+            bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]'
+        )
+
+        async def retry_single(text: str) -> Optional[SubtitleItem]:
+            result = await process_paragraph_async(text, semaphore, state, max_retries=3)
+            success, failed = await state.get_counts()
+            pbar.set_postfix_str(f"✓ {success} | ✗ {failed}", refresh=False)
+            pbar.update(1)
+            return result
+
+        # Process all failed items concurrently
+        tasks = [retry_single(text) for text in failed_texts]
+        retry_results = await asyncio.gather(*tasks)
+        pbar.close()
+
+        # Update existing subtitles with retry results
+        for orig_idx, retry_result in zip(failed_indices, retry_results):
+            if retry_result is not None:
+                existing_subtitles[orig_idx] = retry_result.model_dump()
+            # If still failed, leave the [TRANSLATION FAILED] marker
+
+        # Save updated subtitles
+        with output_path.open('w', encoding='utf-8') as f:
+            json.dump(existing_subtitles, f, ensure_ascii=False, indent=2)
+
+        # Print summary
+        final_success, final_failed = await state.get_counts()
+        print(f"\n{'='*60}")
+        print(f"Retry complete!")
+        print(f"Total retried: {len(failed_indices)}")
+        print(f"Successful: {final_success}")
+        print(f"Still failed: {final_failed}")
+        print(f"Updated output saved to: {output_path}")
+        print(f"{'='*60}")
+
+        return 0
+
+    # Normal mode: Load input paragraphs
     input_path = Path(args.input)
     if not input_path.exists():
         print(f"Error: Input file not found: {args.input}")
