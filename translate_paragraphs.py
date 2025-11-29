@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-Translate Spanish paragraphs to Russian using PydanticAI and OpenAI with concurrent processing.
+Translate English paragraphs to Spanish using PydanticAI and OpenAI with concurrent processing.
 
-Reads paragraphs from paragraphs.json, processes each through:
-1. Cleaning agent: removes special characters and fixes spelling
-2. Translation agent: translates to Russian with refinement step
+Reads paragraphs from paragraphs_48.json and processes each through:
+Translation agent: translates to Spanish with automatic refinement step
 
 Uses async/await with semaphore-controlled concurrency for parallel API calls.
-Output is saved to subtitles.json as an array of objects with ES and RU fields.
+Output is saved to subtitles_48.json as an array of objects with EN and ES fields.
 """
 
 import argparse
@@ -26,56 +25,36 @@ from tqdm import tqdm
 # Pydantic Models
 # ============================================================================
 
-class CleanedText(BaseModel):
-    """Model for cleaned Spanish text."""
-    text: str = Field(description="Cleaned Spanish text with special characters removed and spelling fixed")
-
-
 class TranslationResult(BaseModel):
-    """Model for Russian translation."""
-    translation: str = Field(description="Refined Russian translation of the Spanish text")
+    """Model for Spanish translation."""
+    translation: str = Field(description="Refined Spanish translation of the English text")
 
 
 class SubtitleItem(BaseModel):
-    """Model for final subtitle output with Spanish and Russian text."""
-    ES: str = Field(description="Cleaned Spanish text")
-    RU: str = Field(description="Russian translation")
+    """Model for final subtitle output with English and Spanish text."""
+    EN: str = Field(description="Original English text")
+    ES: str = Field(description="Spanish translation")
 
 
 # ============================================================================
 # PydanticAI Agents
 # ============================================================================
 
-# Agent for cleaning Spanish text
-cleaning_agent = Agent(
-    'openai:gpt-4o',
-    output_type=CleanedText,
-    system_prompt=(
-        "You are a text cleaning specialist for Spanish language texts. "
-        "Your task is to:\n"
-        "1. Remove or fix special characters and encoding errors (like 'Ø', 'œ', 'Æ', etc.)\n"
-        "2. Fix spelling errors while preserving the original meaning\n"
-        "3. Preserve proper Spanish characters (á, é, í, ó, ú, ñ, ü, ¿, ¡)\n"
-        "4. Normalize whitespace and line breaks\n"
-        "5. Keep the text natural and readable in Spanish\n"
-        "Return only the cleaned text without any explanations."
-    )
-)
-
-# Agent for translating to Russian
+# Agent for translating to Spanish
 translation_agent = Agent(
     'openai:gpt-4o',
     output_type=TranslationResult,
     system_prompt=(
-        "You are a professional Spanish to Russian translator specializing in literary texts. "
-        "Translate the provided Spanish text to Russian following these steps:\n"
-        "1. First, create an accurate initial translation from Spanish to Russian\n"
-        "2. Then, refine the Russian translation to ensure:\n"
-        "   - Natural Russian phrasing and word order\n"
+        "You are a professional English to Spanish translator specializing in literary texts. "
+        "Translate the provided English text to Spanish following these steps:\n"
+        "1. First, create an accurate initial translation from English to Spanish\n"
+        "2. Then, refine the Spanish translation to ensure:\n"
+        "   - Natural Spanish phrasing and word order\n"
         "   - Appropriate literary style and tone\n"
         "   - Correct grammar and spelling\n"
+        "   - Proper use of Spanish diacritics (á, é, í, ó, ú, ñ, ü, ¿, ¡)\n"
         "   - Cultural appropriateness\n"
-        "Return only the final refined Russian translation without explanations or the intermediate steps."
+        "Return only the final refined Spanish translation without explanations or the intermediate steps."
     )
 )
 
@@ -116,32 +95,28 @@ async def process_paragraph_async(
     max_retries: int = 3
 ) -> Optional[SubtitleItem]:
     """
-    Process a single paragraph asynchronously: clean and translate.
+    Process a single paragraph asynchronously: translate from English to Spanish.
 
     Args:
-        text: Raw Spanish text to process
+        text: English text to process
         semaphore: Semaphore to limit concurrent requests
         state: Shared processing state for tracking
         max_retries: Maximum number of retry attempts for API calls
 
     Returns:
-        SubtitleItem with cleaned Spanish and Russian translation, or None if failed
+        SubtitleItem with original English and Spanish translation, or None if failed
     """
     async with semaphore:  # Limit concurrent API calls
         # Retry logic with exponential backoff
         for attempt in range(max_retries):
             try:
-                # Step 1: Clean the Spanish text
-                clean_result = await cleaning_agent.run(text)
-                cleaned_spanish = clean_result.output.text
-
-                # Step 2: Translate to Russian
-                translation_result = await translation_agent.run(cleaned_spanish)
-                russian_text = translation_result.output.translation
+                # Translate to Spanish
+                translation_result = await translation_agent.run(text)
+                spanish_text = translation_result.output.translation
 
                 # Create final subtitle item
                 await state.increment_success()
-                return SubtitleItem(ES=cleaned_spanish, RU=russian_text)
+                return SubtitleItem(EN=text, ES=spanish_text)
 
             except Exception as e:
                 if attempt < max_retries - 1:
@@ -232,8 +207,8 @@ async def process_all_paragraphs(
                 else:
                     # Placeholder for failed items
                     current_subtitles.append(SubtitleItem(
-                        ES=paragraphs[results.index(r)] if r in results else "",
-                        RU="[TRANSLATION FAILED]"
+                        EN=paragraphs[results.index(r)] if r in results else "",
+                        ES="[TRANSLATION FAILED]"
                     ))
             await save_subtitles_async(current_subtitles, output_path, save_lock)
 
@@ -253,8 +228,8 @@ async def process_all_paragraphs(
         else:
             # Add placeholder for failed items
             subtitles.append(SubtitleItem(
-                ES=paragraphs[idx],
-                RU="[TRANSLATION FAILED]"
+                EN=paragraphs[idx],
+                ES="[TRANSLATION FAILED]"
             ))
 
     final_success, final_failed = await state.get_counts()
@@ -265,7 +240,7 @@ async def main_async():
     """Main async processing function."""
     # Parse command-line arguments
     parser = argparse.ArgumentParser(
-        description="Translate Spanish paragraphs to Russian using PydanticAI and OpenAI (with concurrency)"
+        description="Translate English paragraphs to Spanish using PydanticAI and OpenAI (with concurrency)"
     )
     parser.add_argument(
         '--limit',
@@ -276,14 +251,14 @@ async def main_async():
     parser.add_argument(
         '--input',
         type=str,
-        default='paragraphs.json',
-        help='Input JSON file with Spanish paragraphs (default: paragraphs.json)'
+        default='paragraphs_48.json',
+        help='Input JSON file with English paragraphs (default: paragraphs_48.json)'
     )
     parser.add_argument(
         '--output',
         type=str,
-        default='subtitles.json',
-        help='Output JSON file for subtitles (default: subtitles.json)'
+        default='subtitles_48.json',
+        help='Output JSON file for subtitles (default: subtitles_48.json)'
     )
     parser.add_argument(
         '--batch-size',
@@ -300,7 +275,7 @@ async def main_async():
     parser.add_argument(
         '--retry-failed',
         action='store_true',
-        help='Retry only failed translations from existing subtitles.json (marked with [TRANSLATION FAILED])'
+        help='Retry only failed translations from existing subtitles_48.json (marked with [TRANSLATION FAILED])'
     )
 
     args = parser.parse_args()
@@ -316,7 +291,7 @@ async def main_async():
         output_path = Path(args.output)
         if not output_path.exists():
             print(f"Error: Cannot retry failed translations - output file not found: {args.output}")
-            print("Run without --retry-failed first to create the initial subtitles.json file")
+            print("Run without --retry-failed first to create the initial subtitles_48.json file")
             return 1
 
         # Load existing subtitles
@@ -327,12 +302,12 @@ async def main_async():
         failed_indices = []
         failed_texts = []
         for idx, item in enumerate(existing_subtitles):
-            if item.get('RU') == '[TRANSLATION FAILED]':
+            if item.get('ES') == '[TRANSLATION FAILED]':
                 failed_indices.append(idx)
-                failed_texts.append(item.get('ES', ''))
+                failed_texts.append(item.get('EN', ''))
 
         if not failed_indices:
-            print("No failed translations found in subtitles.json")
+            print("No failed translations found in subtitles_48.json")
             print("All translations completed successfully!")
             return 0
 
